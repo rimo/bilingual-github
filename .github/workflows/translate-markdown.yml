@@ -88,23 +88,27 @@ jobs:
             echo "Rimo GitHub App credentials not found, will use GITHUB_TOKEN"
           fi
 
+      # 翻訳の commit を呼び出し元の repository に push するための token。
+      # owner と repositories を指定しないので、token の対象は実行中の repository(= 呼び出し元)だけになる。
+      # 権限も contents:write だけに絞る(指定しないと GitHub App の全権限を引き継ぐ)。
       - name: Generate GitHub App Token (for commits only)
         id: generate_token
         if: inputs.output_mode == 'commit' && steps.check_app_creds.outputs.has_app_creds == 'true'
-        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
+        uses: actions/create-github-app-token@v3.3.0
         with:
-          app_id: ${{ secrets.RIMO_GITHUB_APP_ID }}
-          private_key: ${{ secrets.RIMO_GITHUB_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.RIMO_GITHUB_APP_ID }}
+          private-key: ${{ secrets.RIMO_GITHUB_APP_PRIVATE_KEY }}
+          permission-contents: write
 
+      # rimo/bilingual-github は public なので、GitHub App の token を使わず既定の github.token で取得する。
       - name: Checkout Translation Tools Repository
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@v6.0.1
         with:
           repository: rimo/bilingual-github
           path: bilingual-github
-          token: ${{ steps.generate_token.outputs.token || github.token }}
           persist-credentials: false
       - name: Checkout Target Repository
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@v6.0.1
         with:
           path: target-repo
           fetch-depth: 0
@@ -112,7 +116,7 @@ jobs:
           persist-credentials: false
 
       - name: Set Up Python
-        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        uses: actions/setup-python@v6.1.0
         with:
           python-version: '3.8'
 
