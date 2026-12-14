@@ -75,17 +75,42 @@ jobs:
       comment_id: ${{ github.event.comment.id || '' }}
 ```
 #### 3. Translate .md files
+The recommended setup calls the reusable workflow with `output_mode: artifact` and passes **no secrets**.
+The reusable workflow reads the OpenAI API key and the translation GitHub App's ID and private key from
+Secret Manager (`rimo-prod`) with Workload Identity Federation. The pool (`github-translation`, managed in
+rimo/iac-google-cloud `terraform/platform/wif/prod`) exchanges tokens only for runs on `refs/heads/main` of a
+listed repository that call this repository's `translate.yml` / `translate-markdown.yml`, so a workflow
+rewritten on a PR branch cannot read the keys.
+
+- Trigger on `pull_request_target`: the run uses the workflow file from main. Do not check out or run the PR's
+  code in the caller (the example reads the changed files from the API). Skip PRs from forks.
+- Grant `contents: read` and `id-token: write` to the calling job.
+- The `translate-markdown` job translates and uploads the result as the `translations` artifact; it never holds a
+  push credential. The `push-translations` job mints a token of the translation App limited to the calling
+  repository (`permission-contents: write`), applies only `.md` files from the artifact and pushes them to the PR
+  branch as `rimo-translation-bot[bot]` (the translator uses that name to tell its own commits from human edits).
+- Pushes made with the App token trigger the PR's CI on the translation commit.
+- To use it from a new repository, add the repository to `translation_repositories` in rimo/iac-google-cloud
+  `terraform/platform/wif/prod/locals.tf`.
+
+The `translations` artifact contains:
+- `files/<repo-relative path>`: added or modified files.
+- `deleted-files`: NUL-separated list of repo-relative paths to delete (e.g. translations of deleted sources,
+  or `foo.md` renamed to `foo.en.md`).
+
 ```base
 .github/workflows/translate-markdown.yml
 ```
-```python
-name: Trigger Markdown Translation
- 
+```yaml
+name: Translation Markdown
+
+# pull_request_target: the run uses this file from main, so rimo/bilingual-github can read the translation keys from
+# Secret Manager (the pool's condition admits refs/heads/main only). No job here checks out or runs the PR's code.
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
     paths:
-      - '**.md'
+      - "**.md"
 
 # Prevent concurrent runs for the same PR
 concurrency:
@@ -93,25 +118,35 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
-  pull-requests: write
-  
+  contents: read
+
 jobs:
   debug-info:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Debug Information
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_NUMBER: ${{ github.event.number }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+          COMMIT_HASH: ${{ github.sha }}
         run: |
-          echo "Event Name: ${{ github.event_name }}"
-          echo "Ref: ${{ github.ref }}"
-          echo "PR Number: ${{ github.event.number }}"
-          echo "Base Branch: ${{ github.base_ref }}"
-          echo "Head Branch: ${{ github.head_ref }}"
-          echo "Commit Hash: ${{ github.sha }}"
+          echo "Event Name: $EVENT_NAME"
+          echo "Ref: $REF"
+          echo "PR Number: $PR_NUMBER"
+          echo "Base Branch: $BASE_BRANCH"
+          echo "Head Branch: $HEAD_BRANCH"
+          echo "Commit Hash: $COMMIT_HASH"
 
   check-markdown-changes:
     needs: debug-info
-    runs-on: ubuntu-latest
+    # Translations are pushed to the PR branch, which must be in this repository.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      pull-requests: read
     outputs:
       has_changes: ${{ steps.check.outputs.has_changes }}
       is_initial_setup: ${{ steps.check.outputs.is_initial_setup }}
@@ -122,64 +157,69 @@ jobs:
       pr_number: ${{ steps.check.outputs.pr_number }}
       target_branch: ${{ steps.check.outputs.target_branch }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v3
-        with:
-          fetch-depth: 0  
-
       - name: Check for changes
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels) }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.number }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           # Check if this is a PR event and if it has the translation label
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            HAS_LABEL=$(echo '${{ toJson(github.event.pull_request.labels) }}' | jq -r '.[] | select(.name == "needs_markdown_translation") | .name')
-            
-            if [[ "$HAS_LABEL" != "needs_markdown_translation" ]]; then
+          if [[ "$EVENT_NAME" == "pull_request_target" ]]; then
+            HAS_LABEL=$(echo "$PR_LABELS" | jq -r '.[] | select(.name == "need markdown translation") | .name')
+
+            if [[ "$HAS_LABEL" != "need markdown translation" ]]; then
               echo "should_translate=false" >> $GITHUB_OUTPUT
               echo "skip_reason=missing_label" >> $GITHUB_OUTPUT
               echo "skip_translation=true" >> $GITHUB_OUTPUT
               echo "has_changes=false" >> $GITHUB_OUTPUT
-              echo "Translation label 'needs_markdown_translation' not found on PR"
+              echo "Translation label 'need markdown translation' not found on PR"
               exit 0
             fi
           fi
-          
+
           # Check if commit message contains [skip-translation] or is a merge commit
-          COMMIT_MSG='${{ github.event.head_commit.message || github.event.pull_request.title }}'
+          COMMIT_MSG="${COMMIT_MESSAGE:-$PR_TITLE}"
           if [[ "$COMMIT_MSG" == *"[skip-translation]"* ]] || [[ "$COMMIT_MSG" == "Merge pull request"* ]] || [[ "$COMMIT_MSG" == "Merge branch"* ]]; then
             echo "skip_translation=true" >> $GITHUB_OUTPUT
             echo "has_changes=false" >> $GITHUB_OUTPUT
             echo "Skipping translation due to [skip-translation] flag or merge commit"
             exit 0
           fi
-          
+
           echo "skip_translation=false" >> $GITHUB_OUTPUT
-          
+
           # This is always a PR event now
           echo "is_pr=true" >> $GITHUB_OUTPUT
-          echo "pr_number=${{ github.event.number }}" >> $GITHUB_OUTPUT
-          echo "target_branch=${{ github.head_ref }}" >> $GITHUB_OUTPUT
-          
-          # Get changed files from the PR
-          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -E '\.md$|\.en\.md$|\.ja\.md$' || true)
-            
+          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          echo "target_branch=$HEAD_REF" >> $GITHUB_OUTPUT
+
+          # Files changed by the PR (the same set as `git diff base...head`), read from the API so that the PR is not checked out
+          PR_FILES=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[] | [.status, .filename] | @tsv')
+
+          CHANGED_FILES=$(echo "$PR_FILES" | awk -F '\t' '$1 != "removed" { print $2 }' | grep -E '\.md$|\.en\.md$|\.ja\.md$' || true)
+
           # Remove duplicates and format
           CHANGED_FILES=$(echo "$CHANGED_FILES" | tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//')
-          
+
           echo "Changed markdown files: $CHANGED_FILES"
-          
+
           # Check for deleted markdown files in the PR
-          DELETED_FILES=$(git diff --name-only --diff-filter=D origin/${{ github.base_ref }}...HEAD | grep -E '\.md$|\.en\.md$|\.ja\.md$' || true)
+          DELETED_FILES=$(echo "$PR_FILES" | awk -F '\t' '$1 == "removed" { print $2 }' | grep -E '\.md$|\.en\.md$|\.ja\.md$' || true)
           DELETED_FILES=$(echo "$DELETED_FILES" | tr '\n' ',' | sed 's/,$//')
-          
+
           echo "Deleted files: $DELETED_FILES"
-          
+
           if [[ -n "$CHANGED_FILES" ]] || [[ -n "$DELETED_FILES" ]]; then
             echo "has_changes=true" >> $GITHUB_OUTPUT
           else
             echo "has_changes=false" >> $GITHUB_OUTPUT
           fi
-          
+
           echo "changed_files=$CHANGED_FILES" >> $GITHUB_OUTPUT
           echo "deleted_files=$DELETED_FILES" >> $GITHUB_OUTPUT
           echo "is_initial_setup=false" >> $GITHUB_OUTPUT
@@ -188,18 +228,24 @@ jobs:
     needs: check-markdown-changes
     if: needs.check-markdown-changes.outputs.has_changes == 'true' && needs.check-markdown-changes.outputs.skip_translation == 'false'
     uses: rimo/bilingual-github/.github/workflows/translate-markdown.yml@main
-    secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      RIMO_GITHUB_APP_ID: ${{ secrets.RIMO_GITHUB_APP_ID }}
-      RIMO_GITHUB_APP_PRIVATE_KEY: ${{ secrets.RIMO_GITHUB_APP_PRIVATE_KEY }}
+    permissions:
+      contents: read
+      id-token: write
     with:
+      output_mode: artifact
       is_initial_setup: ${{ needs.check-markdown-changes.outputs.is_initial_setup == 'true' }}
       changed_files: ${{ needs.check-markdown-changes.outputs.changed_files }}
       deleted_files: ${{ needs.check-markdown-changes.outputs.deleted_files }}
       is_pr: ${{ needs.check-markdown-changes.outputs.is_pr == 'true' }}
       pr_number: ${{ needs.check-markdown-changes.outputs.pr_number }}
-      target_branch: ${{ needs.check-markdown-changes.outputs.target_branch }}  
+      target_branch: ${{ needs.check-markdown-changes.outputs.target_branch }}
 ```
+
+> `output_mode: commit` (the default) and the `OPENAI_API_KEY` / `RIMO_GITHUB_APP_ID` / `RIMO_GITHUB_APP_PRIVATE_KEY`
+> secrets of the reusable workflow are deprecated and will be removed after all callers migrate to `output_mode: artifact`.
+> Callers still using `commit` must grant `contents: write` to the calling job.
+> `translate.yml` reads the OpenAI API key from Secret Manager in the same way when `OPENAI_API_KEY` is not passed
+> (trigger on `issues` / `issue_comment` / `pull_request_target` and grant `id-token: write`).
 
 ## Steps to Configure the Target Repository
 
@@ -208,6 +254,8 @@ jobs:
 - Under **Security > Secrets and variables > Actions**, add the following
   secret:
   - **OPENAI_API_KEY:** Your OpenAI API key for translations.
+  - Not needed when the repository is listed in `translation_repositories` (see above): the keys are read from
+    Secret Manager. Do not add the GitHub App's private key as a GitHub secret.
 
 #### 2. Enable the Workflows
 Ensure that GitHub Actions are enabled for the repository. The workflows will trigger on the following events:
