@@ -4,7 +4,8 @@ on:
   workflow_call:
     secrets:
       OPENAI_API_KEY:
-        required: true
+        required: false
+        description: 'Deprecated: required only when output_mode is commit. In artifact mode the key is read from Secret Manager.'
       RIMO_GITHUB_APP_ID:
         required: false
         description: 'Deprecated: used only when output_mode is commit. Will be removed after callers migrate to output_mode: artifact.'
@@ -47,15 +48,18 @@ on:
         type: string
         default: 'commit'
         description: >-
-          commit: commit and push translations from this workflow (deprecated).
-          artifact: upload translations as the "translations" artifact for the caller to commit and push (recommended).
+          commit: translate and push in one job with the secrets passed by the caller (deprecated).
+          artifact: read the keys from Secret Manager (rimo-prod) with Workload Identity Federation, upload the
+          translations as the "translations" artifact, and push them from a separate job (recommended).
+          The calling job must grant contents: read and id-token: write, and the run must be on refs/heads/main
+          (issues / issue_comment / pull_request_target / workflow_dispatch); other runs cannot read the keys.
     outputs:
       has_changes:
         description: 'true when translations produced changes (set in artifact mode)'
         value: ${{ jobs.translate-markdown.outputs.has_changes }}
 
-# No workflow-level permissions: the job inherits the caller's GITHUB_TOKEN permissions,
-# so artifact-mode callers can grant contents: read only.
+# No permissions blocks: the jobs inherit the caller's GITHUB_TOKEN permissions, so artifact-mode callers
+# can grant contents: read and id-token: write only.
 
 jobs:
   translate-markdown:
@@ -67,9 +71,14 @@ jobs:
       - name: Validate output_mode
         env:
           OUTPUT_MODE: ${{ inputs.output_mode }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           if [[ "$OUTPUT_MODE" != "commit" && "$OUTPUT_MODE" != "artifact" ]]; then
             echo "::error::output_mode must be 'commit' or 'artifact' (got '$OUTPUT_MODE')"
+            exit 1
+          fi
+          if [[ "$OUTPUT_MODE" == "commit" && -z "$OPENAI_API_KEY" ]]; then
+            echo "::error::OPENAI_API_KEY is required when output_mode is commit"
             exit 1
           fi
 
@@ -129,8 +138,10 @@ jobs:
       - name: Configure Git User
         if: inputs.output_mode == 'commit'
         working-directory: target-repo
+        env:
+          APP_TOKEN: ${{ steps.generate_token.outputs.token }}
         run: |
-          if [ -n "${{ steps.generate_token.outputs.token }}" ]; then
+          if [ -n "$APP_TOKEN" ]; then
             git config user.name "rimo-translation-bot[bot]"
             git config user.email "rimo-translation-bot[bot]@users.noreply.github.com"
           else
@@ -141,13 +152,30 @@ jobs:
       - name: Switch to target branch for PR
         if: inputs.is_pr == true
         working-directory: target-repo
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
         run: |
-          git checkout ${{ inputs.target_branch }}
+          git checkout "$TARGET_BRANCH" --
+
+      - name: Authenticate to Google Cloud
+        if: inputs.output_mode == 'artifact'
+        uses: google-github-actions/auth@v3.0.0
+        with:
+          project_id: rimo-prod
+          workload_identity_provider: projects/647359235155/locations/global/workloadIdentityPools/github-translation/providers/github
+
+      - name: Read the OpenAI API key
+        id: openai
+        if: inputs.output_mode == 'artifact'
+        uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        with:
+          secrets: |-
+            api_key:rimo-prod/translation-openai-api-key
 
       - name: Generate Markdown Translations
         working-directory: target-repo
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ inputs.output_mode == 'artifact' && steps.openai.outputs.api_key || secrets.OPENAI_API_KEY }}
           IS_INITIAL_SETUP: ${{ inputs.is_initial_setup }}
           CHANGED_FILES: ${{ inputs.changed_files }}
           DELETED_FILES: ${{ inputs.deleted_files }}
@@ -192,7 +220,7 @@ jobs:
 
       - name: Upload Translations Artifact
         if: inputs.output_mode == 'artifact' && steps.collect.outputs.has_changes == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: translations
           path: ${{ runner.temp }}/translations
@@ -205,27 +233,29 @@ jobs:
         working-directory: target-repo
         env:
           GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+          IS_PR: ${{ inputs.is_pr }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
         run: |
           # Configure git to use the appropriate token
-          git remote set-url origin https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           
           git add -A
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            if [ "${{ inputs.is_pr }}" = "true" ]; then
+            if [ "$IS_PR" = "true" ]; then
               git commit -m "Update markdown translations"
               
               # Pull with rebase to handle any new commits, then push
               echo "Pulling latest changes before push..."
-              git pull --rebase origin ${{ inputs.target_branch }} || {
+              git pull --rebase origin "refs/heads/$TARGET_BRANCH" || {
                 echo "Rebase conflict detected, aborting and retrying with merge"
                 git rebase --abort
-                git pull origin ${{ inputs.target_branch }}
+                git pull origin "refs/heads/$TARGET_BRANCH"
               }
               
               echo "Pushing translations..."
-              git push origin ${{ inputs.target_branch }}
+              git push origin "HEAD:refs/heads/$TARGET_BRANCH"
             else
               git commit -m "Update markdown translations"
               git pull --rebase origin HEAD || {
@@ -235,3 +265,73 @@ jobs:
               git push
             fi
           fi
+
+  # artifact mode: push the translations to the PR branch with a token of the translation App whose key is read
+  # from Secret Manager. This job does not run the translator.
+  push-translations:
+    needs: translate-markdown
+    if: inputs.output_mode == 'artifact' && inputs.is_pr && needs.translate-markdown.outputs.has_changes == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3.0.0
+        with:
+          project_id: rimo-prod
+          workload_identity_provider: projects/647359235155/locations/global/workloadIdentityPools/github-translation/providers/github
+
+      - name: Read the translation App's ID and private key
+        id: app-key
+        uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        with:
+          secrets: |-
+            app_id:rimo-prod/translation-app-id
+            private_key:rimo-prod/translation-app-private-key
+
+      # owner と repositories を指定しないので、token の対象は実行中の repository(= 呼び出し元)だけになる。
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          app-id: ${{ steps.app-key.outputs.app_id }}
+          private-key: ${{ steps.app-key.outputs.private_key }}
+          permission-contents: write
+
+      - name: Checkout PR branch
+        uses: actions/checkout@v6.0.1
+        with:
+          ref: ${{ inputs.target_branch }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Download translations
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: translations
+          path: ${{ runner.temp }}/translations
+
+      - name: Apply, commit and push translations
+        env:
+          TRANSLATIONS: ${{ runner.temp }}/translations
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          # Apply only regular .md files so the artifact cannot touch anything else in the repository.
+          (cd "$TRANSLATIONS/files" && find . -type f -name '*.md' -print0) |
+            while IFS= read -r -d '' f; do
+              mkdir -p "$(dirname "$f")"
+              cp "$TRANSLATIONS/files/$f" "$f"
+            done
+          while IFS= read -r -d '' f; do
+            case "$f" in *.md) git rm -q --ignore-unmatch -- "$f" ;; esac
+          done < "$TRANSLATIONS/deleted-files"
+
+          git config user.name "rimo-translation-bot[bot]"
+          git config user.email "rimo-translation-bot[bot]@users.noreply.github.com"
+          git add -A -- '*.md'
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Update markdown translations"
+          git pull --rebase origin "refs/heads/$TARGET_BRANCH"
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"

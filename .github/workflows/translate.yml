@@ -4,7 +4,8 @@ on:
   workflow_call:
     secrets:
       OPENAI_API_KEY:
-        required: true
+        required: false
+        description: 'Deprecated. When omitted, the key is read from Secret Manager (rimo-prod) with Workload Identity Federation: the calling job must grant id-token: write and run on refs/heads/main (issues / issue_comment / pull_request_target).'
       REPO_TOKEN:
         required: true
         description: 'GitHub token for repository access'
@@ -24,12 +25,36 @@ on:
 jobs:
   translate:
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      issues: write
-      pull-requests: write
-      contents: read
-    
+    # No permissions block: the job inherits the caller's GITHUB_TOKEN permissions, so a caller that omits
+    # OPENAI_API_KEY can grant id-token: write.
+
     steps:
+      - name: Choose where the OpenAI API key comes from
+        id: key-source
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -n "$OPENAI_API_KEY" ]; then
+            echo "source=caller" >> "$GITHUB_OUTPUT"
+          else
+            echo "source=secret-manager" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to Google Cloud
+        if: steps.key-source.outputs.source == 'secret-manager'
+        uses: google-github-actions/auth@v3.0.0
+        with:
+          project_id: rimo-prod
+          workload_identity_provider: projects/647359235155/locations/global/workloadIdentityPools/github-translation/providers/github
+
+      - name: Read the OpenAI API key
+        id: openai
+        if: steps.key-source.outputs.source == 'secret-manager'
+        uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        with:
+          secrets: |-
+            api_key:rimo-prod/translation-openai-api-key
+
       - name: Checkout Repository
         uses: actions/checkout@v6.0.1
         with:
@@ -58,7 +83,7 @@ jobs:
             "issue_comment")
               python src/actions/translate_comments.py
               ;;
-            "pull_request")
+            "pull_request"|"pull_request_target")
               python src/actions/translate_prs.py
               ;;
             "pull_request_review")
@@ -74,7 +99,7 @@ jobs:
           esac
         env:
           GITHUB_TOKEN: ${{ secrets.REPO_TOKEN }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ steps.key-source.outputs.source == 'secret-manager' && steps.openai.outputs.api_key || secrets.OPENAI_API_KEY }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           COMMENT_ID: ${{ inputs.comment_id }}
           PR_NUMBER: ${{ inputs.issue_number }}
