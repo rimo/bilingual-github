@@ -10,6 +10,12 @@ if not OPENAI_API_KEY:
     raise ValueError("OPENAI_API_KEY is not set. Please ensure it is defined in the environment.")
 
 
+def _escape_for_log(text):
+    """Escape external text (issue / PR text, LLM output, API error bodies) for the GitHub Actions log."""
+    # The Actions runner executes `##[command]` anywhere in a line, so repr() alone is not enough.
+    return repr(text).replace("##[", "##\\[")
+
+
 def _detect_language_unicode(text):
     """
     Fallback language detection using Unicode character ranges.
@@ -75,11 +81,11 @@ def detect_language(text):
     # Strip blockquotes, code blocks, and URLs before detection so that
     # quoted Japanese text in an English reply doesn't skew the result.
     preprocessed = _preprocess_for_detection(text)
-    print(f"[Language Detection] Preprocessed text ({len(preprocessed)} chars): '{preprocessed[:100]}...'")
+    print(f"[Language Detection] Preprocessed text ({len(preprocessed)} chars): {_escape_for_log(preprocessed[:100])}...")
 
     # Limit text to first 500 chars to reduce cost
     sample_text = preprocessed[:500] if len(preprocessed) > 500 else preprocessed
-    print(f"[Language Detection] Analyzing text ({len(sample_text)} chars): '{sample_text[:100]}...'")
+    print(f"[Language Detection] Analyzing text ({len(sample_text)} chars): {_escape_for_log(sample_text[:100])}...")
 
     try:
         url = "https://api.openai.com/v1/chat/completions"
@@ -131,19 +137,19 @@ Respond with ONLY 'ja' or 'en'. Nothing else."""
         if response.status_code == 200:
             result = response.json()
             detected = result["choices"][0]["message"]["content"].strip().lower()
-            print(f"[Language Detection] LLM response: '{detected}'")
+            print(f"[Language Detection] LLM response: {_escape_for_log(detected)}")
 
             # Validate response is one of expected values
             if detected in ["ja", "en"]:
                 print(f"[Language Detection] Result: '{detected}'")
                 return detected
             else:
-                print(f"[Language Detection] Unexpected response: '{detected}', falling back to Unicode detection")
+                print(f"[Language Detection] Unexpected response: {_escape_for_log(detected)}, falling back to Unicode detection")
                 fallback_result = _detect_language_unicode(preprocessed)
                 print(f"[Language Detection] Unicode fallback result: '{fallback_result}'")
                 return fallback_result
         else:
-            print(f"[Language Detection] API failed with status {response.status_code}: {response.text}")
+            print(f"[Language Detection] API failed with status {response.status_code}: {_escape_for_log(response.text)}")
             print("[Language Detection] Falling back to Unicode detection")
             fallback_result = _detect_language_unicode(preprocessed)
             print(f"[Language Detection] Unicode fallback result: '{fallback_result}'")
@@ -224,7 +230,7 @@ def translate_text(text, target_language):
             return translation
         else:
             print(f"Failed to connect to OpenAI API. Status code: {response.status_code}")
-            print(f"Response: {response.text}")
+            print(f"Response: {_escape_for_log(response.text)}")
             return None
 
     except Exception as e:
@@ -315,11 +321,11 @@ Updated translation:"""
             print(f"  - ✓ SUCCESS: translation received")
             print(f"  - translation length: {len(translation)} chars")
             print(f"  - translation lines: {len(translation.splitlines())} lines")
-            print(f"  - Translation preview (first 200 chars): {translation[:200]}...")
+            print(f"  - Translation preview (first 200 chars): {_escape_for_log(translation[:200])}...")
             return translation
         else:
             print(f"  - ✗ ERROR: Incremental translation failed")
-            print(f"  - Response: {response.text}")
+            print(f"  - Response: {_escape_for_log(response.text)}")
             return None
             
     except Exception as e:
