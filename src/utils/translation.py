@@ -9,6 +9,9 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 if not OPENAI_API_KEY:
     raise ValueError("OPENAI_API_KEY is not set. Please ensure it is defined in the environment.")
 
+# (connect, read) seconds. The response is not streamed, so the read timeout covers the whole generation.
+TRANSLATION_TIMEOUT = (10, 600)
+
 
 def _escape_for_log(text):
     """Escape external text (issue / PR text, LLM output, API error bodies) for the GitHub Actions log."""
@@ -222,7 +225,7 @@ def translate_text(text, target_language):
         if "Bearer" not in headers["Authorization"]:
             print("Error: Authorization header is malformed.")
 
-        response = requests.post(url, json=payload, headers=headers)
+        response = requests.post(url, json=payload, headers=headers, timeout=TRANSLATION_TIMEOUT)
 
         if response.status_code == 200:
             result = response.json()
@@ -310,7 +313,7 @@ Updated translation:"""
             "Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '').strip()}"
         }
         
-        response = requests.post(url, json=payload, headers=headers)
+        response = requests.post(url, json=payload, headers=headers, timeout=TRANSLATION_TIMEOUT)
         
         print(f"\n[DEBUG] OpenAI API response:")
         print(f"  - status_code: {response.status_code}")
