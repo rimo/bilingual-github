@@ -42,7 +42,7 @@ jobs:
 
       - name: Authenticate to Google Cloud
         if: steps.key-source.outputs.source == 'secret-manager'
-        uses: google-github-actions/auth@v3.0.0
+        uses: google-github-actions/auth@v3.1.0
         with:
           project_id: rimo-prod
           workload_identity_provider: projects/647359235155/locations/global/workloadIdentityPools/github-translation/providers/github

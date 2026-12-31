@@ -103,7 +103,7 @@ jobs:
       - name: Generate GitHub App Token (for commits only)
         id: generate_token
         if: inputs.output_mode == 'commit' && steps.check_app_creds.outputs.has_app_creds == 'true'
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
           app-id: ${{ secrets.RIMO_GITHUB_APP_ID }}
           private-key: ${{ secrets.RIMO_GITHUB_APP_PRIVATE_KEY }}
@@ -159,7 +159,7 @@ jobs:
 
       - name: Authenticate to Google Cloud
         if: inputs.output_mode == 'artifact'
-        uses: google-github-actions/auth@v3.0.0
+        uses: google-github-actions/auth@v3.1.0
         with:
           project_id: rimo-prod
           workload_identity_provider: projects/647359235155/locations/global/workloadIdentityPools/github-translation/providers/github
@@ -275,7 +275,7 @@ jobs:
 
     steps:
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3.0.0
+        uses: google-github-actions/auth@v3.1.0
         with:
           project_id: rimo-prod
           workload_identity_provider: projects/647359235155/locations/global/workloadIdentityPools/github-translation/providers/github
@@ -291,7 +291,7 @@ jobs:
       # owner と repositories を指定しないので、token の対象は実行中の repository(= 呼び出し元)だけになる。
       - name: Generate GitHub App Token
         id: app-token
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
           app-id: ${{ steps.app-key.outputs.app_id }}
           private-key: ${{ steps.app-key.outputs.private_key }}
